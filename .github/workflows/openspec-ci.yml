@@ -1,0 +1,85 @@
+name: OpenSpec CI
+
+on:
+  pull_request:
+    branches: [main] # Change to the target branch.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openspec-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned so a new OpenSpec release cannot change the gate unexpectedly.
+  OPENSPEC_VERSION: "2.2.0"
+  # Keep CI logs free of OpenSpec telemetry.
+  OPENSPEC_TELEMETRY: "0"
+  DO_NOT_TRACK: "1"
+
+jobs:
+  changes-closed:
+    name: OpenSpec changes closed
+    # Change these labels to match the self-hosted runner of the target repo.
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenSpec CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          version="${OPENSPEC_VERSION#v}"
+          cache_root="${RUNNER_TOOL_CACHE:-${HOME:-/tmp}/.local/share}"
+          install_dir="${cache_root}/openspec/${version}"
+
+          download() {
+            if command -v curl >/dev/null 2>&1; then
+              curl -fsSL "$1"
+            elif command -v wget >/dev/null 2>&1; then
+              wget -qO- "$1"
+            else
+              echo "::error::curl or wget is required to install the OpenSpec CLI"
+              exit 1
+            fi
+          }
+
+          if [ -x "${install_dir}/openspec" ] &&
+             [ "$("${install_dir}/openspec" --version)" = "${version}" ]; then
+            echo "OpenSpec ${version} is already installed at ${install_dir}"
+          else
+            mkdir -p "${install_dir}"
+            echo "Installing OpenSpec ${version} at ${install_dir}"
+            download https://openspec.dev/cli/install.sh | env OPENSPEC_VERSION="${version}" OPENSPEC_INSTALL_DIR="${install_dir}" sh
+          fi
+
+          echo "${install_dir}" >> "${GITHUB_PATH}"
+          "${install_dir}/openspec" --version
+
+      # Optional: validate the main specs too (does not cover archived changes).
+      # - name: Validate OpenSpec specs
+      #   run: openspec validate --specs --strict --no-interactive
+
+      - name: Check that no OpenSpec change is active
+        shell: bash
+        run: |
+          set -euo pipefail
+          active=$(openspec list --json | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["changes"]))')
+          if [ "${active}" -ne 0 ]; then
+            echo "::error::${active} active OpenSpec change(s) found. Complete and archive them before merging."
+            openspec list
+            exit 1
+          fi
+          echo "No active OpenSpec changes."
+
+      - name: Check archived changes have all tasks checked
+        shell: bash
+        run: |
+          set -euo pipefail
+          openspec validate --archived --no-interactive
