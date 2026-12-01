@@ -71,6 +71,66 @@ runner is Windows, use the PowerShell installer from
 `https://openspec.dev/cli/install.ps1` in a `shell: pwsh` step instead; the rest
 of the workflow is bash and must be ported as well.
 
+## Runner bootstrap (tested on Ubuntu, Linux x64)
+
+This is the sequence used to register the test runner. The registration token
+comes from **Settings → Actions → Runners → New self-hosted runner** and is
+valid for about an hour. Do not commit it or paste it into logs.
+
+1. Download the runner package on a machine with a fast GitHub connection. The
+   VPS pulled from GitHub at ~200 KB/s; a local download plus `scp` was much
+   faster.
+
+   ```bash
+   version=2.338.2
+   curl -fL -o actions-runner-linux-x64-$version.tar.gz \
+     https://github.com/actions/runner/releases/download/v$version/actions-runner-linux-x64-$version.tar.gz
+   echo "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40  actions-runner-linux-x64-$version.tar.gz" |
+     sha256sum -c -
+   scp actions-runner-linux-x64-$version.tar.gz srv:/opt/
+   ```
+
+2. On the server, as root:
+
+   ```bash
+   version=2.338.2
+   install -d /opt/actions-runner-test-ci
+   tar -xzf /opt/actions-runner-linux-x64-$version.tar.gz -C /opt/actions-runner-test-ci
+   id -u github-runner >/dev/null 2>&1 || useradd --create-home --shell /bin/bash github-runner
+   chown -R github-runner:github-runner /opt/actions-runner-test-ci
+   ```
+
+3. Register the runner. Strip whitespace from the token: PowerShell pipelines
+   can add a trailing `\r`, and `config.sh` then fails with
+   `New-line characters are not allowed in header values`.
+
+   ```bash
+   read -r -s TOKEN   # paste the token, press Enter
+   TOKEN=$(printf '%s' "$TOKEN" | tr -d '[:space:]')
+   su -s /bin/bash github-runner -c \
+     "cd /opt/actions-runner-test-ci && ./config.sh \
+        --url https://github.com/<owner>/<repo> \
+        --token '$TOKEN' \
+        --name <runner-name> --unattended --replace"
+   unset TOKEN
+   ```
+
+4. Install it as a systemd service under the unprivileged user:
+
+   ```bash
+   cd /opt/actions-runner-test-ci
+   ./svc.sh install github-runner
+   ./svc.sh start
+   ./svc.sh status
+   journalctl -u actions.runner.<owner>-<repo>.<runner-name> -n 20 --no-pager
+   ```
+
+   Wait for `Listening for Jobs` in the log.
+
+5. The first workflow run downloads OpenSpec 2.2.0 into
+   `_work/_tool/openspec/2.2.0`: a 40.7 MB archive and a 90 MB binary. Later
+   runs reuse the cache, so the job takes only a few seconds.
+
 ## Install in another repository
 
 1. Copy the workflow:
@@ -126,6 +186,11 @@ Run these scenarios in the test repository before rolling the gate out:
 | Archived change with one unchecked task | fail, points at its `tasks.md` |
 | All tasks checked and the change archived | pass |
 
+The scenarios were exercised in `mikhail-bogdan/test-ci` on 2026-12-01:
+active 0/2 -> fail, active 2/2 -> fail, archived 1/2 -> fail, archived 2/2 ->
+pass. The first run took about 10 minutes because it downloaded OpenSpec; later
+runs took under 30 seconds.
+
 After the test repository is green, copy the workflow to the real repository,
 repeat one passing and one failing PR, and only then make the check required.
 
@@ -139,6 +204,16 @@ conditions:
 
 Fix those once (archive or tick the tasks), or scope the check to the PR diff
 before making it required.
+
+## Rollout checklist
+
+- [ ] Copy `.github/workflows/openspec-ci.yml` to the target repository.
+- [ ] Adjust `runs-on`, the target branch, and `OPENSPEC_VERSION`.
+- [ ] Register the runner with the steps above.
+- [ ] Open a test PR with an active change; confirm the check fails.
+- [ ] Complete and archive the change; confirm the check passes.
+- [ ] Add `OpenSpec changes closed` to required status checks.
+- [ ] Close the test PR without merging.
 
 ## Design notes and limitations
 
